@@ -3,6 +3,8 @@ from flask_cors import CORS
 from scraper import scrape_reviews
 from sentiment_analyzer import analyze_sentiment
 from collections import Counter
+import csv
+import io
 import os
 from dotenv import load_dotenv
 from pymongo import MongoClient
@@ -32,41 +34,76 @@ if MONGO_URI:
 else:
     print("MONGO_URI not found in environment. Database storage is disabled. Set it in .env file.")
 
-@app.route('/api/search', methods=['GET'])
-def search_product():
-    product_url = request.args.get('url', '')
-    if not product_url:
-        return jsonify({"error": "No URL provided"}), 400
+REVIEW_TEXT_COLUMN_ALIASES = (
+    "text",
+    "review",
+    "review_text",
+    "feedback",
+    "feedback_text",
+    "comment",
+    "message",
+    "Tweet Text",
+)
 
-    # Scrape reviews
-    product_name, reviews_data = scrape_reviews(product_url)
-    
+
+def normalize_review_text(value):
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def review_text_from_row(row):
+    normalized_row = {
+        str(key).strip().casefold(): value
+        for key, value in row.items()
+    }
+    for alias in REVIEW_TEXT_COLUMN_ALIASES:
+        text = normalize_review_text(normalized_row.get(alias.casefold()))
+        if text:
+            return text
+    return ""
+
+
+def unique_reviews(reviews):
+    seen = set()
+    clean_reviews = []
+    for review in reviews:
+        text = normalize_review_text(review)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        clean_reviews.append({"text": text})
+    return clean_reviews
+
+
+def reviews_from_csv(uploaded_file):
+    stream = io.StringIO(uploaded_file.read().decode("utf-8-sig"))
+    return unique_reviews(
+        review_text_from_row(row)
+        for row in csv.DictReader(stream)
+    )
+
+
+def build_analysis(product_name, product_url, reviews_data):
     analyzed_reviews = []
     sentiment_counts = { 'positive': 0, 'negative': 0, 'neutral': 0 }
     all_words = []
 
     for review in reviews_data:
-        # Analyze sentiment
         sentiment = analyze_sentiment(review['text'], review.get('rating'))
         review['sentiment'] = sentiment['label']
         review['score'] = sentiment['score']
-        
-        # Count sentiment frequencies
         sentiment_counts[sentiment['label']] += 1
-        
-        # Simple word extraction for word frequency (ignoring basic stop words)
+
         words = [w.lower() for w in review['text'].replace('.', '').replace('!', '').split()]
         stop_words = set(['is', 'this', 'a', 'the', 'for', 'to', 'and', 'my', 'i', 'it', 'of'])
         filtered_words = [w for w in words if w not in stop_words and len(w) > 3]
         all_words.extend(filtered_words)
-        
+
         analyzed_reviews.append(review)
 
-    # Word Frequency calculation
     word_freq = Counter(all_words).most_common(10)
-
-    # Compile result data
-    result = {
+    return {
         "product": product_name,
         "product_url": product_url,
         "total_reviews": len(analyzed_reviews),
@@ -75,6 +112,17 @@ def search_product():
         "reviews": analyzed_reviews,
         "timestamp": datetime.datetime.utcnow().isoformat()
     }
+
+
+@app.route('/api/search', methods=['GET'])
+def search_product():
+    product_url = request.args.get('url', '')
+    if not product_url:
+        return jsonify({"error": "No URL provided"}), 400
+
+    # Scrape reviews
+    product_name, reviews_data = scrape_reviews(product_url)
+    result = build_analysis(product_name, product_url, reviews_data)
 
     # Save to MongoDB if configured
     if db_collection is not None:
@@ -89,6 +137,23 @@ def search_product():
     if '_id' in result:
         del result['_id']
 
+    return jsonify(result), 200
+
+@app.route('/api/reviews/batch', methods=['POST'])
+def analyze_review_batch():
+    product_name = request.form.get("product") or "Uploaded Reviews"
+    if "file" in request.files:
+        reviews_data = reviews_from_csv(request.files["file"])
+    else:
+        payload = request.get_json(silent=True) or {}
+        product_name = payload.get("product", product_name)
+        rows = payload.get("rows", [])
+        reviews_data = unique_reviews(review_text_from_row(row) for row in rows)
+
+    if not reviews_data:
+        return jsonify({"error": "No valid review text found"}), 400
+
+    result = build_analysis(product_name, "uploaded-file", reviews_data)
     return jsonify(result), 200
 
 if __name__ == '__main__':
